@@ -12,11 +12,12 @@ arch=$(uname -m)
 for os in $oslist
 do
     echo "SLES $os"
-    container=ghcr.io/bcumming/uenv-build-sles$os:$arch
-    echo "pulling $container..."
-    podman pull $container
-    #container=uenv-sles$os
-    #podman build -f ./dockerfiles/sles$os . -t $container >& log-$os
+    #container=ghcr.io/bcumming/uenv-build-sles$os:$arch
+    #echo "pulling $container..."
+    #podman pull $container
+    container=uenv-sles$os
+    echo "building $container..."
+    podman build -f ./dockerfiles/sles$os . -t $container >& log-$os
     for slurm in $slurmlist
     do
         echo "    Slurm version $slurm"
