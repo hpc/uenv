@@ -42,6 +42,13 @@ Configure via `-Doption=value` with `meson setup`:
 - `cli=true|false` - Build CLI tool (default: true)
 - `slurm_plugin=true|false` - Build Slurm plugin (default: true)
 - `squashfs_mount=true|false` - Build squashfs-mount helper (default: false)
+- `fuse=true|false` - Select the mount backend (default: false). `false` is the
+  legacy kernel-driver backend, which requires the setuid-root `squashfs-mount`
+  helper. `true` is the rootless squashfuse backend, which mounts inside an
+  unprivileged user namespace and needs no setuid bit. See "The FUSE / rootless
+  mount backend" below.
+- `fuse_version=3` - FUSE API version. Only `3` is supported (the vendored
+  libfuse is fuse3); retained for compatibility.
 
 ### Subproject options and stale build directories
 
@@ -235,8 +242,8 @@ sudo meson install --destdir=$STAGE --no-rebuild --skip-subprojects
     - the CLI performs this by updating the environment variable store that is used to create `environ` for the call to exec in step 5
     - the Slurm plugin sets environment variables using setenv/getenv in the local context, and letting Slurm forward the environment to the remote context
 5. Mount squashfs image at mount point
-    - the CLI does this by execing the squashfs_mount setuid helper, which in turn runs step 6 below
-    - the Slurm plugin performs the mount in the remote context as root before the daemon forks the MPI processes
+    - the CLI does this by execing the squashfs_mount helper, which in turn runs step 6 below. In the default (`fuse=false`) build this helper is setuid-root and mounts with the kernel driver; in the `fuse=true` build it is unprivileged and mounts with squashfuse in a user namespace
+    - the Slurm plugin performs the mount in the remote context as root before the daemon forks the MPI processes (`fuse=false`), or rootlessly per-task in a user namespace (`fuse=true`)
 6. Execute command with environment from view
 
 ### Dependencies
@@ -253,6 +260,8 @@ All dependencies are built as static libraries via meson wrap:
 - Catch2 - testing (when tests enabled)
 - barkeep - progress indicators (header-only in `extern/`)
 - OpenSSL - the TLS backend for libcurl; no uenv code calls it directly
+- squashfuse, libfuse (fuse3), zstd - only when `fuse=true`; the rootless mount
+  backend. See "The FUSE / rootless mount backend" below.
 
 ### The OpenSSL subproject is not a meson build
 
@@ -283,6 +292,87 @@ Consequences worth knowing:
   extracted subproject** - the packagefiles are copied over the unpacked tarball
   only when it is first extracted. Delete `subprojects/openssl-<version>/` to pick
   changes up.
+
+## The FUSE / rootless mount backend
+
+uenv has two mutually exclusive ways to mount a squashfs image, selected at
+build time by the `fuse` meson option:
+
+- **`fuse=false` (default) - kernel driver + setuid helper.** The squashfs image
+  is mounted with the in-kernel squashfs driver via libmount (`src/uenv/mount.cpp`,
+  `do_mount`). This needs root, obtained either from the setuid-root
+  `squashfs-mount` helper (CLI path) or from the Slurm daemon's remote context
+  (`src/slurm/plugin.cpp`, `init_post_opt_remote`). This is the fully-static,
+  no-runtime-dependencies build that ships on Alps.
+- **`fuse=true` - rootless squashfuse.** The image is mounted with
+  `squashfuse_ll` (low-level FUSE) inside an unprivileged user namespace
+  (`unshare(CLONE_NEWUSER|CLONE_NEWNS)` + map-root), so **nothing needs the
+  setuid bit or any root configuration** beyond the Slurm plugin itself. This is
+  for sites where a namespace/privilege-dropping plugin makes the kernel `mount`
+  path unusable. It requires the kernel to allow unprivileged user namespaces
+  and access to `/dev/fuse`.
+
+The switch is `#ifdef UENV_FUSE_MOUNT` in `src/squashfs-mount/squashfs-mount.cpp`
+and `#ifdef UENV_FUSE` in the Slurm plugin. The rootless mount code is
+`src/uenv/rootless.cpp` (`unshare_mount_map_root`, `do_sqfs_ll_mount`,
+`map_effective_user`, `exit_sandbox`); it links `libsquashfuse_ll` and drives the
+fuse session loop itself, forking a child that stays in `fuse_session_loop` and
+is reaped by `PR_SET_PDEATHSIG` when the job ends. Multi-task nodes coordinate
+via `src/uenv/ns_join.*`: one "winner" task mounts, the others join its
+`{user,mnt}` namespaces. The child reports mount failures by logging and
+`exit()`ing (it must never return up its own call stack); the parent detects that
+through the sync pipe and returns a `util::expected` error.
+
+### squashfuse, libfuse and zstd are vendored static subprojects
+
+Like OpenSSL, the fuse backend's dependencies are built from source rather than
+found on the system, so a fuse-enabled binary has **no runtime dependency** on a
+system libfuse/libsquashfuse (`ldd` shows only libc/libstdc++/libm/libgcc_s plus
+libmount). They are pulled in only when `fuse=true`:
+
+- **zstd** (`subprojects/zstd.wrap`) - the wrapdb wrap, static. The squashfs
+  compression backend. Published under the name `libzstd`.
+- **libfuse** (`subprojects/libfuse.wrap`) - fuse **3.x**, a *native* meson
+  project, static. Do **not** use wrapdb's `fuse.wrap`, which is pinned to libfuse
+  2.9.9. `utils`/`examples`/`tests`/`useroot`/`enable-io-uring` are all off, and
+  `disable-libc-symbol-version=true` is required - libfuse's versioned libc
+  symbols otherwise break linking its static lib into the shared Slurm plugin
+  module ("failed to set dynamic section sizes"). libfuse does not
+  `override_dependency('fuse3')`, so `meson.build` does it after building the
+  subproject, so the squashfuse packagefile can find it by name.
+- **squashfuse** (`subprojects/squashfuse.wrap` +
+  `subprojects/packagefiles/squashfuse/`) - upstream (vasi/squashfuse 0.6.2) is
+  **autotools only, with no meson port anywhere**, so - exactly like OpenSSL -
+  this repo overlays its own build via `patch_directory = squashfuse`. Unlike
+  OpenSSL it is a *native* meson build (the source set is tiny): the packagefile
+  `meson.build` runs `gen_swap.sh` as a `custom_target` to generate
+  `swap.{c,h}.inc`, synthesizes `config.h` with `configure_file`, compiles only
+  the `libsquashfuse_ll` source set (the low-level lib, not the high-level lib or
+  the `ll_main.c` CLI) with the zstd/zlib backends, and exposes
+  `libsquashfuse_ll_dep` via `override_dependency('squashfuse_ll', ...)`. Only
+  fuse3 is supported (`FUSE_USE_VERSION=32`).
+
+Two sharp edges the packagefile works around, both worth knowing before touching
+it:
+
+- **`config.h` name collision.** squashfuse's `common.h` does
+  `#include "config.h"`, and several subprojects (e.g. libarchive) also generate
+  a build-dir `config.h`, all of which land on the parent target's `-I` search
+  path. To make squashfuse's macros authoritative - notably
+  `HAVE_LINUX_TYPES_LE16`, which decides whether `squashfs_fs.h` defines its own
+  `__le*` typedefs and thus whether a consumer TU that also pulls in
+  `<linux/types.h>` gets a conflicting typedef - the packagefile force-includes
+  its own `config.h` by absolute path (`-include`) in the public compile args.
+- **No generic macros in that config.h.** Because it is force-included into
+  consumer TUs, a bare `VERSION` macro would clash with another subproject's
+  `config.h` under `-Werror`. Only the `PACKAGE*` names squashfuse actually
+  references (in `fuseprivate.c`) are defined; `VERSION` is deliberately omitted.
+
+As with OpenSSL, editing `subprojects/packagefiles/squashfuse/*` has no effect on
+an already-extracted subproject: delete `subprojects/squashfuse-0.6.2/` (or
+`meson subprojects download squashfuse`) to pick changes up. libfuse and
+squashfuse do not build on macOS (libfuse errors out); build/test the fuse path
+in a Linux environment.
 
 ## Development Notes
 

@@ -147,15 +147,38 @@ lib_src = [
 use_fuse = get_option('fuse')
 
 if use_fuse
+    # fuse and squashfuse are vendored as static meson subprojects so that a
+    # fuse-enabled uenv has no runtime dependency on a system libfuse or
+    # libsquashfuse. libfuse is a native meson project; squashfuse is autotools
+    # upstream and is built by a custom packagefile (see
+    # subprojects/packagefiles/squashfuse/). Both statically link the zstd/zlib
+    # compression backends, which are themselves subprojects.
+    #
+    # fuse_version is retained for compatibility but only fuse3 is vendored.
     fuse_version = get_option('fuse_version')
-    if fuse_version == '2'
-        fuse_dep = dependency('fuse', required: true)
-    elif fuse_version == '3'
-        fuse_dep = dependency('fuse3', required: true)
-    else
-        error('fuse_version must be 2 or 3')
+    if fuse_version != '3'
+        error('only fuse_version=3 is supported by the vendored libfuse subproject')
     endif
-    squashfuse_dep = dependency('squashfuse_ll', static: false)
+    # override_dependency('zlib') is already in place from the zlib subproject
+    # configured above, so squashfuse picks up the same static zlib.
+    zstd_dep = subproject('zstd', default_options: ['warning_level=0', 'werror=false', 'default_library=static']).get_variable('libzstd_dep')
+    fuse_dep = subproject('libfuse',
+            default_options: [
+                'warning_level=0', 'werror=false', 'default_library=static',
+                'utils=false', 'examples=false', 'tests=false',
+                'useroot=false', 'enable-io-uring=false', 'disable-mtab=true',
+                # libfuse's versioned libc symbols (symver attributes) break
+                # linking its static lib into the shared slurm plugin module
+                # ("failed to set dynamic section sizes"); disable them.
+                'disable-libc-symbol-version=true',
+            ]).get_variable('libfuse_dep')
+    # libfuse's meson build does not override_dependency('fuse3'), and the zstd
+    # wrap provides 'libzstd' not 'zstd'; publish both under the names the
+    # squashfuse packagefile looks them up by, so it links these same static
+    # libraries rather than falling back to whatever is on the build host.
+    meson.override_dependency('fuse3', fuse_dep)
+    meson.override_dependency('libzstd', zstd_dep)
+    squashfuse_dep = subproject('squashfuse').get_variable('libsquashfuse_ll_dep')
 endif
 
 

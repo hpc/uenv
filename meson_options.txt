@@ -3,6 +3,13 @@ option('tests', type: 'feature', value: 'disabled')
 option('slurm_plugin', type: 'boolean', value: true)
 option('cli', type: 'boolean', value: true)
 option('squashfs_mount', type: 'boolean', value: false)
+# fuse=false (the default) builds the legacy kernel-driver backend: squashfs
+# images are mounted with the in-kernel squashfs driver, which requires the
+# setuid-root squashfs-mount helper (or root in the slurm remote context).
+# Set fuse=true to build the rootless squashfuse backend, which mounts images
+# with squashfuse_ll inside an unprivileged user namespace, so neither the
+# squashfs-mount helper nor any other component needs the setuid bit or root
+# configuration (beyond the slurm plugin).
 option('fuse', type: 'boolean', value: false)
 option('fuse_version', type: 'string', value: '3')
 

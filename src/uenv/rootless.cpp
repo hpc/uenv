@@ -5,7 +5,7 @@
 #include <fmt/format.h>
 #include <sched.h>
 extern "C" {
-#include <squashfuse/ll.h>
+#include <ll.h>
 }
 #include "macros.h"
 #include "posix_io.h"
@@ -159,7 +159,7 @@ static void init_fs_ops(struct fuse_lowlevel_ops* sqfs_ll_ops) {
 // Adapted from `squashfuse_ll` written by Dave Vasilevsky <dave@vasilevsky.ca>
 // Ref: https://github.com/vasi/squashfuse/blob/master/ll_main.c
 util::expected<void, std::string> do_sqfs_ll_mount(const mount_pair& entry,
-                                                   bool fuse_st) {
+                                                   [[maybe_unused]] bool fuse_st) {
     spdlog::trace("do_sqfs_ll_mount");
     // use a pipe to synchronize parent and child process
     int pipe_wait[2];
@@ -217,7 +217,11 @@ util::expected<void, std::string> do_sqfs_ll_mount(const mount_pair& entry,
         // OPEN FS
         err = !(ll = sqfs_ll_open(entry.sqfs.c_str(), offset));
         if (err) {
-            return util::unexpected{"sqfs_ll_open failed\n"};
+            // the child cannot return an error to the parent's call stack;
+            // it reports failure by exiting without writing to the pipe (the
+            // parent's read() then returns 0). log for diagnostics.
+            spdlog::error("sqfs_ll_open failed for {}", entry.sqfs.string());
+            exit(1);
         }
         if (!err) {
             // startup fuse
@@ -258,10 +262,14 @@ util::expected<void, std::string> do_sqfs_ll_mount(const mount_pair& entry,
                         teardown_idle_timeout();
                         fuse_remove_signal_handlers(ch.session);
                     } else {
-                        util::unexpected{"set signal handlers failed."};
+                        // already daemonized and signalled the parent, so it
+                        // is too late to report this over the pipe; log and
+                        // fall through to cleanup + exit.
+                        spdlog::error("set signal handlers failed");
                     }
                 } else {
-                    util::unexpected{"daemonize failed"};
+                    spdlog::error("fuse daemonize failed");
+                    exit(1);
                 }
                 sqfs_ll_destroy(ll);
 
@@ -280,32 +288,38 @@ util::expected<void, std::string> do_sqfs_ll_mount(const mount_pair& entry,
                 // `sqfs_ll_mount`/`fuse_session_new`, otherwise it leaks.
                 fuse_session_destroy(ch.session);
             } else {
+                // mount failed before daemonizing: log the specific squashfs
+                // error and exit so the parent detects the failure via the
+                // pipe (read() returns 0).
+                const char* reason = "unknown error";
                 switch (sqfs_ret) {
-                case SQFS_ERR: {
-                    return util::unexpected{
-                        fmt::format("SQFS_ERR {} ", strerror(errno))};
-                }
-                case SQFS_BADFORMAT: {
-                    return util::unexpected{
-                        "SQFS_BADFORMAT (unsupported file format)"};
-                }
-                case SQFS_BADVERSION: {
-                    return util::unexpected{"SQFS_BADVERSION\n"};
-                }
-                case SQFS_BADCOMP: {
-                    return util::unexpected{"SQFS_BADCOMP\n"};
-                }
-                case SQFS_UNSUP: {
-                    return util::unexpected{
-                        "SQFS_UNSUP, unsupported feature\n"};
-                }
-                case SQFS_OK: {
+                case SQFS_ERR:
+                    reason = "SQFS_ERR";
+                    break;
+                case SQFS_BADFORMAT:
+                    reason = "SQFS_BADFORMAT (unsupported file format)";
+                    break;
+                case SQFS_BADVERSION:
+                    reason = "SQFS_BADVERSION";
+                    break;
+                case SQFS_BADCOMP:
+                    reason = "SQFS_BADCOMP";
+                    break;
+                case SQFS_UNSUP:
+                    reason = "SQFS_UNSUP (unsupported feature)";
+                    break;
+                case SQFS_OK:
+                    reason = "SQFS_OK";
                     break;
                 }
-                }
+                spdlog::error("sqfs_ll_mount failed for {}: {}",
+                              entry.mount.string(), reason);
+                sqfs_ll_destroy(ll);
+                exit(1);
             }
         } else {
-            return util::unexpected{"sqfs_ll_open_failed"};
+            spdlog::error("sqfs_ll_open failed");
+            exit(1);
         }
         fuse_opt_free_args(&args);
         free(ll);
@@ -317,10 +331,13 @@ util::expected<void, std::string> do_sqfs_ll_mount(const mount_pair& entry,
         int res = read(pipe_wait[0], buf, 256);
         if (res == 0) {
             // The child process has exited before reaching fuse_session_loop.
-            util::unexpected{"mounting sqfs file failed\n"};
+            return util::unexpected{
+                fmt::format("mounting sqfs file {} failed", entry.sqfs.string())};
         }
         if (res < 0) {
-            util::unexpected{"mounting sqfs file failed\n"};
+            return util::unexpected{
+                fmt::format("mounting sqfs file {} failed: {}",
+                            entry.sqfs.string(), strerror(errno))};
         }
     }
 
